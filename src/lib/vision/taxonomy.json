@@ -35,7 +35,7 @@
     "shorts": ["denim shorts", "tailored shorts", "athletic shorts"],
     "skirt": ["mini skirt", "midi skirt", "maxi skirt"],
     "dress": ["mini dress", "midi dress", "maxi dress", "jumpsuit"],
-    "shoes": ["sneakers", "ankle boots", "knee-high boots", "high heels", "loafers", "ballet flats", "sandals", "oxford shoes"],
+    "shoes": ["sneakers", "ankle boots", "knee-high boots", "high heels", "platform heels", "mules", "clogs", "loafers", "ballet flats", "mary janes", "sandals", "oxford shoes"],
     "bag": ["tote bag", "shoulder bag", "crossbody bag", "backpack", "clutch"],
     "glasses": ["sunglasses", "eyeglasses"],
     "hat": ["baseball cap", "beanie", "beret", "bucket hat", "wide-brim hat"],

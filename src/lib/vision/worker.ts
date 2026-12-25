@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
 import { Sam2Model, SiglipVisionModel, Tensor, YolosForObjectDetection } from "@huggingface/transformers";
-import type { Box, FoundPiece } from "../types";
-import { mainColor, nameColor } from "./color";
+import { familyOf } from "../closet";
+import type { Box, FoundPiece, NamedPiece } from "../types";
+import { mainColor, namedColors, nameColor } from "./color";
 import { clean, sample, separate, smooth, type Mask } from "./mask";
 import { decode, dedupe } from "./postprocess";
 import { typesByGroup } from "./taxonomy";
@@ -13,6 +14,7 @@ type Progress = { status: string; file?: string; loaded?: number; total?: number
 
 const DETECTOR = "onnx-community/yolos-fashionpedia-ONNX";
 const CUTTER = "onnx-community/sam2.1-hiera-tiny-ONNX";
+const CUTTER_MB = 62; // download size
 const TAGGER = "Marqo/marqo-fashionSigLIP";
 
 // Garments whose pattern is worth guessing. Glasses, shoes and so on are left as solid.
@@ -34,21 +36,33 @@ const SMALL = new Set(["shoes", "bag", "belt", "watch", "glasses", "hat", "tie",
 
 const say = (id: string, message: string) => postMessage({ id, kind: "progress", message });
 
-let loading: ReturnType<typeof load> | null = null;
+/** Loads something once, and tries again next time if that failed. */
+function once<T>(load: (id: string) => Promise<T>) {
+  let loading: Promise<T> | null = null;
+  return (id: string) => (loading ??= load(id).catch((e) => {
+    loading = null;
+    throw e;
+  }));
+}
 
-async function load(id: string) {
+function options(id: string, size: number) {
   const files = new Map<string, [number, number]>();
   const progress_callback = (p: Progress) => {
     if (p.status !== "progress" || !p.file || !/\.onnx(_data)?$/.test(p.file) || !p.total) return;
     files.set(p.file, [p.loaded ?? 0, p.total]);
     const done = [...files.values()].reduce((s, f) => s + f[0], 0) / 1e6;
-    say(id, `Getting the photo reader ready, first time only: ${done.toFixed(0)} of about 210 MB`);
+    say(id, `Getting the photo reader ready, first time only: ${done.toFixed(0)} of about ${size} MB`);
   };
-  const options = { dtype: "q8", device: "wasm", progress_callback } as const;
-  const [detector, cutter, tagger, labels] = await Promise.all([
-    YolosForObjectDetection.from_pretrained(DETECTOR, options),
-    Sam2Model.from_pretrained(CUTTER, options) as Promise<Sam2Model>,
-    SiglipVisionModel.from_pretrained(TAGGER, options),
+  return { dtype: "q8", device: "wasm", progress_callback } as const;
+}
+
+const getCutter = once((id) => Sam2Model.from_pretrained(CUTTER, options(id, CUTTER_MB)) as Promise<Sam2Model>);
+
+// Needed only when Claude isn't naming the pieces.
+const getNamer = once(async (id) => {
+  const [detector, tagger, labels] = await Promise.all([
+    YolosForObjectDetection.from_pretrained(DETECTOR, options(id, 210 - CUTTER_MB)),
+    SiglipVisionModel.from_pretrained(TAGGER, options(id, 210 - CUTTER_MB)),
     fetch("/label-embeddings.json").then(async (r): Promise<Labels> => {
       if (!r.ok) throw new Error("The clothing labels didn't load.");
       const raw = (await r.json()) as Record<"types" | "styles" | "patterns", Packed>;
@@ -61,8 +75,8 @@ async function load(id: string) {
       };
     }),
   ]);
-  return { detector, cutter, tagger, labels };
-}
+  return { detector, tagger, labels };
+});
 
 type Draw = (ctx: OffscreenCanvasRenderingContext2D) => void;
 const IMAGENET = { mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225] };
@@ -146,12 +160,71 @@ function cutOut(image: ImageBitmap, box: Box, mask: Mask | null) {
   return { canvas: out.canvas, hex: mainColor(fabric) };
 }
 
-async function read(id: string, blob: Blob) {
-  loading ??= load(id);
-  const { detector, cutter, tagger, labels } = await loading.catch((e) => {
-    loading = null; // let the next photo retry the download
-    throw e;
+/** Outlines each piece. Every mask comes back in the order of the boxes. */
+async function outline(id: string, image: ImageBitmap, boxes: Box[]): Promise<Mask[]> {
+  const cutter = await getCutter(id);
+  say(id, `Cutting out ${boxes.length} ${boxes.length === 1 ? "piece" : "pieces"}`);
+  const SAM = 1024;
+  const features = await cutter.get_image_embeddings({
+    pixel_values: toTensor(SAM, SAM, IMAGENET, (ctx) => ctx.drawImage(image, 0, 0, SAM, SAM)),
   });
+  const masks: Mask[] = [];
+  for (const { x, y, w, h } of boxes) {
+    const corners = Float32Array.from([x, y, x + w, y + h], (v) => v * SAM);
+    const out = await cutter({ ...features, input_boxes: new Tensor("float32", corners, [1, 1, 4]) });
+    const scores = Array.from(out.iou_scores.data as Float32Array);
+    const best = scores.indexOf(Math.max(...scores));
+    const size = out.pred_masks.dims.at(-1)!;
+    const data = (out.pred_masks.data as Float32Array).slice(best * size * size, (best + 1) * size * size);
+    masks.push({ size, data, quality: scores[best] });
+  }
+  return masks;
+}
+const tidy = (masks: Mask[]) => separate(masks).map((m) => clean(smooth(m)));
+const lift = (image: ImageBitmap, box: Box, mask: Mask) =>
+  (mask.quality > 0.5 && cutOut(image, box, mask)) || cutOut(image, box, null);
+const toBlob = (c: OffscreenCanvas) => c.convertToBlob({ type: "image/webp", quality: 0.9 });
+
+const CLOSE_UP = 140; // pixels
+
+/** A small thing is easier to recognize in place than cut out, so show a square of the photo around it. */
+async function closeUp(image: ImageBitmap, box: Box) {
+  const [w, h] = [box.w * image.width, box.h * image.height];
+  const side = Math.min(image.width, image.height, Math.max(CLOSE_UP, Math.max(w, h) * 1.5));
+  const at = (middle: number, room: number) => Math.min(room - side, Math.max(0, middle - side / 2));
+  const x = at((box.x + box.w / 2) * image.width, image.width);
+  const y = at((box.y + box.h / 2) * image.height, image.height);
+  const size = Math.min(320, Math.round(side * 2));
+  const ctx = canvas(size, size);
+  ctx.beginPath();
+  ctx.roundRect(0, 0, size, size, size * 0.06);
+  ctx.clip();
+  ctx.drawImage(image, x, y, side, side, 0, 0, size, size);
+  return toBlob(ctx.canvas);
+}
+
+/** Cuts out pieces that have already been named, and measures the exact shade of each. */
+async function cutNamed(id: string, blob: Blob, named: NamedPiece[]) {
+  const image = await createImageBitmap(blob);
+  const masks = tidy(await outline(id, image, named.map((n) => n.box)));
+  const pieces: FoundPiece[] = [];
+  for (const [i, piece] of named.entries()) {
+    const small = Math.max(piece.box.w * image.width, piece.box.h * image.height) < 60;
+    if (piece.group === "jewelry" || small) {
+      pieces.push({ ...piece, hex: namedColors[piece.colorName], cutout: await closeUp(image, piece.box) });
+      continue;
+    }
+    const cut = lift(image, piece.box, masks[i]);
+    // Shadows can throw the measurement off, so it only counts when it agrees with the name.
+    const agrees = cut && familyOf(nameColor(cut.hex)) === familyOf(piece.colorName);
+    pieces.push({ ...piece, hex: agrees ? cut.hex : namedColors[piece.colorName], cutout: cut ? await toBlob(cut.canvas) : null });
+  }
+  image.close();
+  return pieces;
+}
+
+async function read(id: string, blob: Blob) {
+  const { detector, tagger, labels } = await getNamer(id);
   say(id, "Finding the pieces");
   const image = await createImageBitmap(blob);
   const { width: W, height: H } = image;
@@ -166,25 +239,10 @@ async function read(id: string, blob: Blob) {
     return [];
   }
 
-  say(id, `Cutting out ${found.length} ${found.length === 1 ? "piece" : "pieces"}`);
-  const SAM = 1024;
-  const features = await cutter.get_image_embeddings({
-    pixel_values: toTensor(SAM, SAM, IMAGENET, (ctx) => ctx.drawImage(image, 0, 0, SAM, SAM)),
-  });
-  const outlined: { piece: (typeof found)[number]; mask: Mask }[] = [];
-  for (const piece of found) {
-    const { x, y, w: bw, h: bh } = piece.box;
-    const corners = Float32Array.from([x, y, x + bw, y + bh], (v) => v * SAM);
-    const out = await cutter({ ...features, input_boxes: new Tensor("float32", corners, [1, 1, 4]) });
-    const scores = Array.from(out.iou_scores.data as Float32Array);
-    const best = scores.indexOf(Math.max(...scores));
-    const size = out.pred_masks.dims.at(-1)!;
-    const data = (out.pred_masks.data as Float32Array).slice(best * size * size, (best + 1) * size * size);
-    const mask = { size, data, quality: scores[best] };
-    if (SMALL.has(piece.group) && mask.quality < 0.3) continue;
-    outlined.push({ piece, mask });
-  }
-  const masks = separate(outlined.map((o) => o.mask)).map((m) => clean(smooth(m)));
+  const outlined = (await outline(id, image, found.map((f) => f.box)))
+    .map((mask, i) => ({ piece: found[i], mask }))
+    .filter(({ piece, mask }) => !SMALL.has(piece.group) || mask.quality >= 0.3);
+  const masks = tidy(outlined.map((o) => o.mask));
 
   say(id, "Working out what each piece is");
   const embed = async (draw: Draw) => {
@@ -195,8 +253,8 @@ async function read(id: string, blob: Blob) {
   };
   const style = closest(await embed((ctx) => ctx.drawImage(image, 0, 0, 224, 224)), labels.styles);
   const pieces: FoundPiece[] = [];
-  for (const [i, { piece, mask }] of outlined.entries()) {
-    const cut = (mask.quality > 0.5 && cutOut(image, piece.box, masks[i])) || cutOut(image, piece.box, null);
+  for (const [i, { piece }] of outlined.entries()) {
+    const cut = lift(image, piece.box, masks[i]);
     if (!cut) continue;
     const { x, y, w: bw, h: bh } = piece.box;
     const inPlace = await embed((ctx) => ctx.drawImage(image, x * W, y * H, bw * W, bh * H, 0, 0, 224, 224));
@@ -215,7 +273,7 @@ async function read(id: string, blob: Blob) {
       hex: cut.hex,
       colorName: nameColor(cut.hex),
       box: piece.box,
-      cutout: await cut.canvas.convertToBlob({ type: "image/webp", quality: 0.9 }),
+      cutout: await toBlob(cut.canvas),
     });
   }
   image.close();
@@ -224,10 +282,11 @@ async function read(id: string, blob: Blob) {
 
 // One photo at a time: the models already use every core they can.
 let queue = Promise.resolve();
-addEventListener("message", ({ data }: MessageEvent<{ id: string; image: Blob }>) => {
+addEventListener("message", ({ data }: MessageEvent<{ id: string; image: Blob; named?: NamedPiece[] }>) => {
   queue = queue.then(async () => {
     try {
-      postMessage({ id: data.id, kind: "done", pieces: await read(data.id, data.image) });
+      const pieces = data.named ? await cutNamed(data.id, data.image, data.named) : await read(data.id, data.image);
+      postMessage({ id: data.id, kind: "done", pieces });
     } catch (e) {
       console.error(e);
       postMessage({ id: data.id, kind: "failed", message: e instanceof Error ? e.message : String(e) });

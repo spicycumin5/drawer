@@ -1,4 +1,4 @@
-import type { Outfit, Piece } from "./types";
+import type { Outfit, Piece, PieceFacts } from "./types";
 
 /** Share of the board's height each kind of piece gets, so a coat looks bigger than a belt. */
 const heights: Record<string, number> = {
@@ -36,7 +36,7 @@ export function arrange(pieces: Piece[]): Layout {
 export type Swatch = { name: string; hex: string; count: number };
 
 /** Colors across all pieces, most used first, each shown as the shade seen most recently. */
-export function palette(pieces: Piece[]): Swatch[] {
+export function palette(pieces: PieceFacts[]): Swatch[] {
   const found = new Map<string, Swatch>();
   for (const p of pieces) {
     const s = found.get(p.colorName);

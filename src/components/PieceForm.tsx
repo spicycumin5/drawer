@@ -1,6 +1,7 @@
 "use client";
 import { ArrowLeft, Trash2 } from "lucide-react";
-import type { Piece } from "@/lib/types";
+import type { ReactNode } from "react";
+import type { PieceFacts } from "@/lib/types";
 import { namedColors, nameColor } from "@/lib/vision/color";
 import { groupOf, materials, patterns, styles, typesByGroup } from "@/lib/vision/taxonomy";
 import { nameOf } from "./Garment";
@@ -19,9 +20,13 @@ function Choice({ label, value, options, onChange, blank }: {
   );
 }
 
-export function PieceForm({ piece, onChange, onRemove, onBack }: {
-  piece: Piece;
-  onChange: (change: Partial<Piece>) => void;
+type Editable = PieceFacts & { material: string; note?: string };
+
+export function PieceForm({ piece, removeLabel = "Remove this piece", children, onChange, onRemove, onBack }: {
+  piece: Editable;
+  removeLabel?: string;
+  children?: ReactNode;
+  onChange: (change: Partial<Editable>) => void;
   onRemove: () => void;
   onBack: () => void;
 }) {
@@ -32,8 +37,10 @@ export function PieceForm({ piece, onChange, onRemove, onBack }: {
       <div className="form-head">
         <button type="button" className="icon" aria-label="Back to all pieces" onClick={onBack}><ArrowLeft /></button>
         <h2>{nameOf(piece)}</h2>
-        <button type="button" className="icon" aria-label="Remove this piece" title="Remove this piece" onClick={onRemove}><Trash2 /></button>
+        <button type="button" className="icon" aria-label={removeLabel} title={removeLabel} onClick={onRemove}><Trash2 /></button>
       </div>
+
+      {children}
 
       <fieldset>
         <legend>Type</legend>
@@ -74,6 +81,10 @@ export function PieceForm({ piece, onChange, onRemove, onBack }: {
         <Choice label="Material" value={piece.material} options={materials} blank="Not sure" onChange={(material) => onChange({ material })} />
         <Choice label="Style" value={piece.style} options={styles} onChange={(style) => onChange({ style })} />
       </div>
+      <label className="field">
+        <span>Notes</span>
+        <textarea className="input" rows={2} maxLength={300} value={piece.note ?? ""} placeholder="Brand, size, details to look for" onChange={(e) => onChange({ note: e.target.value })} />
+      </label>
     </div>
   );
 }

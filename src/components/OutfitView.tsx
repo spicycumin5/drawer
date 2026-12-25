@@ -3,20 +3,23 @@ import { Check, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { accuracy } from "@/lib/accuracy";
 import { arrange, type Placed } from "@/lib/board";
-import type { Outfit, Piece } from "@/lib/types";
+import { blank, matchInCloset } from "@/lib/closet";
+import type { ClosetItem, Outfit, Piece } from "@/lib/types";
 import { Garment, nameOf } from "./Garment";
+import { Ownership, type OwnActions } from "./Ownership";
 import { Photo } from "./Photo";
 import { PieceForm } from "./PieceForm";
 
 const isTyping = (t: EventTarget | null) => t instanceof HTMLElement && !!t.closest("input, select, textarea");
 
-function Accuracy({ outfits }: { outfits: Outfit[] }) {
-  const a = accuracy(outfits);
+function Accuracy({ outfits, by = "device" }: { outfits: Outfit[]; by: Outfit["reader"] }) {
+  // Each reader is scored on its own photos.
+  const a = accuracy(outfits.filter((o) => (o.reader ?? "device") === by));
   if (!a.photos) return null;
   const rows = [["Type", a.type], ["Color", a.color], ["Pattern", a.pattern], ["Style", a.style]] as const;
   return (
     <details className="accuracy">
-      <summary>Reading accuracy</summary>
+      <summary>{by === "claude" ? "Claude\u2019s accuracy" : "This PC\u2019s accuracy"}</summary>
       <p>
         {a.photos} checked {a.photos === 1 ? "photo" : "photos"}, {a.suggested} pieces found.
         {" "}{a.wrong} weren&rsquo;t there and {a.missed} {a.missed === 1 ? "was" : "were"} missed.
@@ -26,9 +29,11 @@ function Accuracy({ outfits }: { outfits: Outfit[] }) {
   );
 }
 
-export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpdate, onRemovePiece, onDelete, onRead, onApprove }: {
+export function OutfitView({ outfit, outfits, closet, own, message, selected, onSelect, onUpdate, onRemovePiece, onDelete, onRead, onApprove }: {
   outfit: Outfit;
   outfits: Outfit[];
+  closet: ClosetItem[];
+  own: OwnActions;
   message?: string;
   selected: string | null;
   onSelect: (id: string | null) => void;
@@ -61,8 +66,7 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
     onUpdate((o) => ({
       ...o,
       pieces: [...o.pieces, {
-        id, box: null, cutout: null, group: "top", type: "t-shirt", pattern: "solid", style: pieces[0]?.style ?? "casual",
-        hex: "#f6f6f5", colorName: "white", material: "", suggested: null, removed: false,
+        ...blank, id, box: null, cutout: null, style: pieces[0]?.style ?? blank.style, material: "", suggested: null, removed: false,
       }],
     }));
     onSelect(id);
@@ -99,7 +103,7 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
         )}
         {busy && (
           <div className="reading">
-            <Photo blob={outfit.image} alt="" />
+            <Photo picture={outfit.image} alt="" />
             <p role="status">{message ?? "Waiting for the photos before it"}</p>
             <span className="bar" aria-hidden />
           </div>
@@ -116,7 +120,7 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
       <aside className="panel" aria-label="Details">
         <div className="panel-scroll">
           <div className="photo" data-small={!!piece} style={{ "--ratio": outfit.width / outfit.height } as React.CSSProperties}>
-            <Photo blob={outfit.image} alt="Original outfit photo" />
+            <Photo picture={outfit.image} alt="Original outfit photo" />
             {pieces.map((p) => p.box && (
               <button
                 key={p.id} type="button" className="spot" data-lit={lit === p.id} tabIndex={-1} aria-label={nameOf(p)}
@@ -130,7 +134,9 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
             <PieceForm
               key={piece.id} piece={piece} onBack={() => onSelect(null)} onRemove={() => onRemovePiece(piece)}
               onChange={(next) => onUpdate((o) => ({ ...o, pieces: o.pieces.map((p) => (p.id === piece.id ? { ...p, ...next } : p)) }))}
-            />
+            >
+              <Ownership spot={{ outfitId: outfit.id, pieceId: piece.id }} piece={piece} match={matchInCloset(piece, closet)} actions={own} />
+            </PieceForm>
           ) : (
             <>
               {ready && (
@@ -143,7 +149,7 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
                       >
                         <i style={{ background: p.hex }} />
                         <span>{nameOf(p)}</span>
-                        <small>{[p.pattern !== "solid" && p.pattern, p.material].filter(Boolean).join(", ")}</small>
+                        <small>{[p.pattern !== "solid" && p.pattern, p.material, matchInCloset(p, closet)?.kind === "owned" && "owned"].filter(Boolean).join(", ")}</small>
                       </button>
                     </li>
                   ))}
@@ -154,7 +160,8 @@ export function OutfitView({ outfit, outfits, message, selected, onSelect, onUpd
                 <button type="button" className="text" disabled={busy} onClick={onRead}><RotateCcw />Read again</button>
                 <button type="button" className="text" onClick={onDelete}><Trash2 />Delete photo</button>
               </div>
-              <Accuracy outfits={outfits} />
+              {ready && outfit.readerNote && <p className="reader-note">{outfit.readerNote}, so this PC read the photo. You can read it again later.</p>}
+              <Accuracy outfits={outfits} by={outfit.reader} />
             </>
           )}
         </div>

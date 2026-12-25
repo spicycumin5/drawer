@@ -1,24 +1,36 @@
 "use client";
-import { Check, ClipboardPaste, ImagePlus, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, ClipboardPaste, ImagePlus, LogOut, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { nextToCheck } from "@/lib/board";
+import { blank, toItem, type Wanted } from "@/lib/closet";
 import { readClipboard, readTransfer, toImages, type Pasted } from "@/lib/pasted";
-import type { Outfit, Piece } from "@/lib/types";
+import type { Store } from "@/lib/store/types";
+import type { ClosetItem, Outfit, Piece } from "@/lib/types";
+import { ClosetView } from "./ClosetView";
 import { nameOf } from "./Garment";
 import { OutfitView } from "./OutfitView";
-import { Photo } from "./Photo";
+import type { OwnActions } from "./Ownership";
+import { Photo, PictureSource } from "./Photo";
 import { PiecesView } from "./PiecesView";
-import { useOutfits } from "./useOutfits";
+import { useDrawer } from "./useDrawer";
+import { WatchView } from "./WatchView";
+
+type View = "photos" | "pieces" | "closet" | "watch";
+const tabs: [View, string][] = [["photos", "Outfits"], ["pieces", "Pieces"], ["closet", "Closet"], ["watch", "Watch list"]];
 
 const statusText: Record<Outfit["status"], string> = {
   waiting: "Waiting", reading: "Reading", review: "To check", checked: "Checked", failed: "Not read",
 };
 
-export function Workspace() {
-  const { outfits, progress, notice, setNotice, add, update, remove, restore, read } = useOutfits();
+export function Workspace({ store, account }: { store: Store; account?: { email: string; signOut: () => void } }) {
+  const {
+    outfits, closet, loadError, load, progress, closetReading, notice, setNotice, add, addOwned,
+    update, remove, restore, read, saveItem, updateItem, removeItem, mark,
+  } = useDrawer(store);
+  const [item, setItem] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
-  const [view, setView] = useState<"photos" | "pieces">("photos");
+  const [view, setView] = useState<View>("photos");
   const [dragging, setDragging] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const current = outfits?.find((o) => o.id === chosen) ?? outfits?.[0];
@@ -34,10 +46,16 @@ export function Workspace() {
 
   const pickFiles = useCallback(
     async (files: File[]) => {
+      // In the closet, photos are of clothes the person owns.
+      if (view === "closet") {
+        const id = await addOwned(files);
+        if (id) setItem(id);
+        return;
+      }
       const first = await add(files);
       if (first) open(first);
     },
-    [add, open],
+    [add, addOwned, open, view],
   );
 
   const take = useCallback(
@@ -63,6 +81,7 @@ export function Workspace() {
 
   useEffect(() => {
     const paste = (e: ClipboardEvent) => {
+      if (e.target instanceof HTMLElement && e.target.closest("input, textarea")) return;
       e.preventDefault();
       void take(readTransfer(e.clipboardData));
     };
@@ -90,7 +109,7 @@ export function Workspace() {
     if (view !== "photos" || !outfits?.length || !current) return;
     const key = (e: KeyboardEvent) => {
       const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
-      if (!step || (e.target instanceof HTMLElement && e.target.closest("input, select, summary"))) return;
+      if (!step || (e.target instanceof HTMLElement && e.target.closest("input, select, textarea, summary"))) return;
       const next = outfits[outfits.indexOf(current) + step];
       if (!next) return;
       e.preventDefault();
@@ -133,6 +152,46 @@ export function Workspace() {
     [currentId, removePiece],
   );
 
+  const showItem = useCallback((id: string) => {
+    setItem(id);
+    setView("closet");
+  }, []);
+
+  const own: OwnActions = useMemo(() => ({
+    add: (spots, piece) => {
+      const made = toItem(piece);
+      saveItem(made);
+      const undoMark = mark(spots, { closetId: made.id, skipped: false });
+      setNotice({ text: `${nameOf(piece)} is in your closet`, undo: () => { undoMark(); removeItem(made.id); } });
+    },
+    same: (spots, it) => {
+      const undo = mark(spots, { closetId: it.id, skipped: false });
+      setNotice({ text: `Matched to your ${nameOf(it)}`, undo });
+    },
+    notSame: (spot, piece, it) => {
+      const undo = mark([spot], { closetId: undefined, notSame: [...(piece.notSame ?? []), it.id] });
+      setNotice({ text: `Not matched to your ${nameOf(it)}`, undo });
+    },
+    show: showItem,
+  }), [mark, removeItem, saveItem, setNotice, showItem]);
+
+  const skip = (w: Wanted, skipped: boolean) => {
+    const undo = mark(w.spotted, { skipped });
+    setNotice({ text: skipped ? `Skipped ${nameOf(w.piece)}` : `${nameOf(w.piece)} is back on the watch list`, undo });
+  };
+
+  const removeOwned = useCallback((it: ClosetItem) => {
+    removeItem(it.id);
+    setItem(null);
+    setNotice({ text: `Removed ${nameOf(it)} from your closet`, undo: () => { saveItem(it); setItem(it.id); } });
+  }, [removeItem, saveItem, setNotice]);
+
+  const addByHand = () => {
+    const made = toItem(blank);
+    saveItem(made);
+    setItem(made.id);
+  };
+
   const approve = (outfit: Outfit) => {
     const next = nextToCheck(outfits ?? [], outfit.id);
     update(outfit.id, (o) => ({ ...o, status: "checked" }));
@@ -144,18 +203,23 @@ export function Workspace() {
   };
 
   return (
+    <PictureSource value={store.picture}>
     <div className="app">
       <header className="top">
         <h1>Drawer</h1>
-        {!!outfits?.length && (
+        {outfits && (
           <nav className="tabs" aria-label="View">
-            <button type="button" aria-current={view === "photos" ? "page" : undefined} onClick={() => setView("photos")}>Outfits</button>
-            <button type="button" aria-current={view === "pieces" ? "page" : undefined} onClick={() => setView("pieces")}>Pieces</button>
+            {tabs.map(([v, name]) => (
+              <button key={v} type="button" aria-current={view === v ? "page" : undefined} onClick={() => { setView(v); if (!notice?.action) setNotice(null); }}>{name}</button>
+            ))}
           </nav>
         )}
         <div className="top-actions">
           <button type="button" className="button" onClick={pasteFromButton}><ClipboardPaste />Paste</button>
-          <button type="button" className="button primary" onClick={() => input.current?.click()}><ImagePlus />Add photos</button>
+          <button type="button" className="button primary" onClick={() => input.current?.click()}><ImagePlus />{view === "closet" ? "Add clothes" : "Add photos"}</button>
+          {account && (
+            <button type="button" className="icon" aria-label={`Sign out ${account.email}`} title={`Sign out ${account.email}`} onClick={account.signOut}><LogOut /></button>
+          )}
         </div>
         <input
           ref={input} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden
@@ -163,18 +227,42 @@ export function Workspace() {
         />
       </header>
 
-      {outfits?.length === 0 && (
+      {!outfits && (
+        <main className="full">
+          {loadError ? (
+            <div className="message" role="alert">
+              <h2>Your outfits couldn&rsquo;t be opened</h2>
+              <p>{loadError}</p>
+              <button type="button" className="button primary" onClick={() => void load()}>Try again</button>
+            </div>
+          ) : <p className="opening" role="status">Opening your drawer</p>}
+        </main>
+      )}
+
+      {outfits?.length === 0 && view === "photos" && (
         <main className="start">
           <div className="start-drop">
             <h2>Lay out an outfit you&nbsp;love</h2>
             <p>Drop a photo here, or copy one from Pinterest and press <kbd>Ctrl</kbd> <kbd>V</kbd>. Drawer cuts out each piece so you can see what the look is made of.</p>
             <button type="button" className="button primary" onClick={() => input.current?.click()}><ImagePlus />Add photos</button>
-            <p className="fine">Photos are read on this computer. The first one takes a few minutes while about 210 MB downloads.</p>
+            <p className="fine">{account ? "Photos are read on this computer." : "Photos you add are sent to Claude, using your own plan, to name each piece. They are saved only in this browser."} The first one takes longer while the cutting tool downloads.</p>
           </div>
         </main>
       )}
 
-      {!!outfits?.length && view === "pieces" && <main className="full"><PiecesView outfits={outfits} onOpen={open} /></main>}
+      {outfits && view === "pieces" && <main className="full"><PiecesView outfits={outfits} onOpen={open} /></main>}
+      {outfits && view === "watch" && (
+        <main className="full"><WatchView outfits={outfits} closet={closet} own={own} onSkip={skip} onOpen={open} /></main>
+      )}
+      {outfits && view === "closet" && (
+        <main className="full">
+          <ClosetView
+            closet={closet} outfits={outfits} selected={item} reading={closetReading} onSelect={setItem}
+            onChange={updateItem} onRemove={removeOwned} onAddByHand={addByHand}
+            onAddPhotos={() => input.current?.click()} onOpenOutfit={open}
+          />
+        </main>
+      )}
 
       {!!outfits?.length && view === "photos" && current && (
         <main className="desk">
@@ -185,14 +273,14 @@ export function Workspace() {
                 key={o.id} type="button" aria-current={o.id === current.id} data-status={o.status}
                 aria-label={`Photo ${i + 1}, ${statusText[o.status]}`} onClick={() => open(o.id)}
               >
-                <Photo blob={o.image} alt="" />
+                <Photo picture={o.image} alt="" />
                 {o.status === "checked" && <span className="done"><Check /></span>}
                 {(o.status === "reading" || o.status === "waiting" || o.status === "failed") && <span className="state">{statusText[o.status]}</span>}
               </button>
             ))}
           </nav>
           <OutfitView
-            key={current.id} outfit={current} outfits={outfits} message={progress[current.id]}
+            key={current.id} outfit={current} outfits={outfits} closet={closet} own={own} message={progress[current.id]}
             selected={selected} onSelect={setSelected} onUpdate={(c) => update(current.id, c)}
             onRemovePiece={removeFromCurrent} onDelete={() => deletePhoto(current)}
             onRead={() => readAgain(current)} onApprove={() => approve(current)}
@@ -204,10 +292,12 @@ export function Workspace() {
         <div className="toast" role="status" key={notice.text}>
           <span>{notice.text}</span>
           {notice.undo && <button type="button" onClick={() => { notice.undo?.(); setNotice(null); }}>Undo</button>}
+          {notice.action && <button type="button" onClick={() => { setNotice(null); notice.action?.run(); }}>{notice.action.label}</button>}
           <button type="button" className="icon" aria-label="Dismiss" onClick={() => setNotice(null)}><X /></button>
         </div>
       )}
-      {dragging && <div className="dropping" aria-hidden><span>Drop to add</span></div>}
+      {dragging && <div className="dropping" aria-hidden><span>{view === "closet" ? "Drop to add to your closet" : "Drop to add"}</span></div>}
     </div>
+    </PictureSource>
   );
 }
